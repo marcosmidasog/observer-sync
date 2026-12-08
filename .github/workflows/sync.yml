@@ -1,0 +1,61 @@
+name: Observer Garmin sync
+
+on:
+  schedule:
+    # 05:00, 08:00 and 12:00 UTC: early, after you usually sync your watch, and midday.
+    - cron: "0 5,8,12 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Days to sync (30 for a first backfill)"
+        default: "3"
+
+concurrency: observer-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # Garmin refreshes its token by itself. We keep the newest token in the
+      # Actions cache between runs; the secret is only used for the very first run.
+      - name: Restore Garmin token
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.garminconnect
+          key: garmin-token-${{ github.run_id }}
+          restore-keys: garmin-token-
+
+      - name: Seed token from secret on first run
+        env:
+          GARMIN_TOKENS_B64: ${{ secrets.GARMIN_TOKENS_B64 }}
+        run: |
+          if [ ! -f ~/.garminconnect/garmin_tokens.json ]; then
+            mkdir -p ~/.garminconnect && chmod 700 ~/.garminconnect
+            echo "$GARMIN_TOKENS_B64" | base64 -d > ~/.garminconnect/garmin_tokens.json
+            chmod 600 ~/.garminconnect/garmin_tokens.json
+          fi
+
+      - name: Sync
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          TZ_NAME: ${{ vars.TZ_NAME || 'Europe/Madrid' }}
+          SLEEP_NEED_HOURS: ${{ vars.SLEEP_NEED_HOURS || '7.5' }}
+          SYNC_DAYS: ${{ github.event.inputs.days || '3' }}
+        run: python sync.py
+
+      - name: Save refreshed Garmin token
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.garminconnect
+          key: garmin-token-${{ github.run_id }}
