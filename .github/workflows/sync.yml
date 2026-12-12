@@ -47,7 +47,8 @@ jobs:
 
       - name: Sync
         env:
-          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          OBSERVER_API_URL: ${{ secrets.OBSERVER_API_URL }}
+          OBSERVER_KEY: ${{ secrets.OBSERVER_KEY }}
           TZ_NAME: ${{ vars.TZ_NAME || 'Europe/Madrid' }}
           SLEEP_NEED_HOURS: ${{ vars.SLEEP_NEED_HOURS || '7.5' }}
           SYNC_DAYS: ${{ github.event.inputs.days || '3' }}

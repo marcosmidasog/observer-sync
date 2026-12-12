@@ -1,8 +1,8 @@
-"""Observer nightly sync: Garmin -> Notion Daily Log, then readiness + stability.
+"""Observer nightly sync: Garmin -> Google Sheets Daily Log, then readiness + stability.
 
 Environment variables:
-  NOTION_TOKEN        Notion internal integration secret (required)
-  NOTION_DAILY_LOG_DB Daily Log database id (default: the one created for Observer)
+  OBSERVER_API_URL    URL of the "Observer API" Apps Script web app (required)
+  OBSERVER_KEY        secret key from the Config tab of the sheet (required)
   GARMIN_TOKEN_DIR    folder holding garmin_tokens.json (default ~/.garminconnect)
   TZ_NAME             your time zone (default Europe/Madrid)
   SYNC_DAYS           how many recent days to (re)sync (default 3; use 30 for a backfill)
@@ -24,92 +24,53 @@ from zoneinfo import ZoneInfo
 import requests
 from garminconnect import Garmin
 
-NOTION_TOKEN = os.environ["NOTION_TOKEN"]
-DB_ID = os.environ.get("NOTION_DAILY_LOG_DB", "430791665ed4812c84fadf1f731a3eaf")
+API_URL = os.environ["OBSERVER_API_URL"]
+API_KEY = os.environ["OBSERVER_KEY"]
 TOKEN_DIR = os.path.expanduser(os.environ.get("GARMIN_TOKEN_DIR", "~/.garminconnect"))
 TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Madrid"))
 SYNC_DAYS = int(os.environ.get("SYNC_DAYS", "3"))
 SLEEP_NEED = float(os.environ.get("SLEEP_NEED_HOURS", "7.5"))
 MIN_DAYS_FOR_READINESS = 7
 
-NOTION = "https://api.notion.com/v1"
-HEADERS = {
-    "Authorization": f"Bearer {NOTION_TOKEN}",
-    "Notion-Version": "2022-06-28",
-    "Content-Type": "application/json",
-}
 
-
-# ---------------------------------------------------------------- Notion helpers
-def notion(method: str, path: str, body: dict | None = None) -> dict:
-    for attempt in range(5):
-        r = requests.request(method, f"{NOTION}{path}", headers=HEADERS, json=body, timeout=30)
-        if r.status_code == 429:
-            time.sleep(float(r.headers.get("Retry-After", "1")) + attempt)
+# ---------------------------------------------------------------- Sheets API helpers
+def api(action: str, **params) -> object:
+    """Call the Observer Apps Script web app and return its data."""
+    last = None
+    for attempt in range(4):
+        try:
+            r = requests.post(API_URL, json={"key": API_KEY, "action": action, **params}, timeout=90)
+            r.raise_for_status()
+            res = r.json()
+        except (requests.RequestException, ValueError) as e:
+            last = e
+            time.sleep(3 * (attempt + 1))
             continue
-        if r.status_code >= 400:
-            raise RuntimeError(f"Notion {method} {path} -> {r.status_code}: {r.text[:500]}")
-        time.sleep(0.35)  # stay under ~3 requests/second
-        return r.json()
-    raise RuntimeError("Notion rate limit kept failing")
+        if not res.get("ok"):
+            raise RuntimeError(f"Observer API {action}: {res.get('error')}")
+        return res.get("data")
+    raise RuntimeError(f"Observer API {action} kept failing: {last}")
 
 
 def query_rows(since: date) -> dict[str, dict]:
-    """Return {YYYY-MM-DD: page} for rows with Date >= since."""
-    rows: dict[str, dict] = {}
-    body: dict = {
-        "filter": {"property": "Date", "date": {"on_or_after": since.isoformat()}},
-        "page_size": 100,
-    }
-    while True:
-        res = notion("POST", f"/databases/{DB_ID}/query", body)
-        for page in res["results"]:
-            d = (page["properties"].get("Date", {}).get("date") or {}).get("start")
-            if d:
-                rows[d[:10]] = page
-        if not res.get("has_more"):
-            return rows
-        body["start_cursor"] = res["next_cursor"]
+    """Return {YYYY-MM-DD: row} for rows with Date >= since."""
+    return {r["Date"]: r for r in api("getHistory", since=since.isoformat()) or [] if r.get("Date")}
 
 
-def num(page: dict | None, prop: str) -> float | None:
-    if not page:
+def num(row: dict | None, prop: str):
+    if not row:
         return None
-    p = page["properties"].get(prop)
-    if not p:
-        return None
-    if p["type"] == "number":
-        return p["number"]
-    if p["type"] == "select":
-        return (p["select"] or {}).get("name")
-    return None
+    v = row.get(prop)
+    return None if v == "" else v
 
 
-def upsert_day(rows: dict[str, dict], day: str, props: dict) -> dict:
-    page = rows.get(day)
-    if page:
-        page = notion("PATCH", f"/pages/{page['id']}", {"properties": props})
-    else:
-        props = {
-            "Day": {"title": [{"text": {"content": day}}]},
-            "Date": {"date": {"start": day}},
-            **props,
-        }
-        page = notion("POST", "/pages", {"parent": {"database_id": DB_ID}, "properties": props})
-    rows[day] = page
-    return page
+def upsert_day(rows: dict[str, dict], day: str, fields: dict) -> None:
+    api("saveDay", date=day, fields=fields)
+    rows.setdefault(day, {"Date": day}).update(fields)
 
 
-def n(v):  # Notion number value
-    return {"number": None if v is None else round(float(v), 1)}
-
-
-def sel(v):
-    return {"select": None if not v else {"name": str(v)}}
-
-
-def text(v: str):
-    return {"rich_text": [{"text": {"content": v[:1900]}}] if v else []}
+def n(v):
+    return None if v is None else round(float(v), 1)
 
 
 # ---------------------------------------------------------------- Garmin
@@ -257,17 +218,17 @@ def main() -> None:
     for k in range(SYNC_DAYS - 1, -1, -1):
         day = (today - timedelta(days=k)).isoformat()
         data = garmin_day(g, day)
-        props = {key: (sel(v) if key == "HRV status" else n(v)) for key, v in data.items()}
-        props["Synced at"] = {"date": {"start": now_iso}}
-        upsert_day(rows, day, props)
+        fields = {key: (v or None if key == "HRV status" else n(v)) for key, v in data.items()}
+        fields["Synced at"] = now_iso
+        upsert_day(rows, day, fields)
         print(f"synced {day}: " + ", ".join(f"{k}={v}" for k, v in data.items() if v is not None))
 
     status, reasons, count = readiness(rows, today)
     stab = stability(rows, today)
     upsert_day(rows, today.isoformat(), {
-        "Readiness": sel(status),
-        "Readiness reasons": text("\n".join(reasons) if reasons else "All signals in your normal range"),
-        "Warning count": n(count),
+        "Readiness": status,
+        "Readiness reasons": "\n".join(reasons) if reasons else "All signals in your normal range",
+        "Warning count": count,
         "Stability": n(stab),
     })
     print(f"today {today}: {status} ({count} warnings), stability {stab}")
